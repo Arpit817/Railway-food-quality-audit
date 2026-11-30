@@ -7,6 +7,7 @@ import { feedbackSchema } from '../utils/validationSchemas.js';
 import { useTokenResolutionQuery, useMetadataQuery, useCreateComplaintMutation } from '../api/index.js';
 import { feedbackApi } from '../api/complaintsApi.js';
 import { useUIStore } from '../store/uiStore.js';
+import { decodeQRFromImageFile, decodeQRFromVideoFrame } from '../utils/qrDecoder.js';
 
 // ─── Star Rating Component (inline, touch-friendly) ──────────────────────────
 function StarRatingInput({ value, onChange, label }) {
@@ -45,6 +46,7 @@ export function PassengerMobileView({ initialToken = '', onBackToDashboard }) {
   const [manualCode, setManualCode] = useState('');
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [isDecodingImage, setIsDecodingImage] = useState(false);
 
   // After QR scan: 'choose' | 'feedback' | 'complaint' | 'feedbackDone' | 'complaintDone'
   const [activeFlow, setActiveFlow] = useState('choose');
@@ -52,6 +54,7 @@ export function PassengerMobileView({ initialToken = '', onBackToDashboard }) {
   const videoRef = React.useRef(null);
   const streamRef = React.useRef(null);
   const scanIntervalRef = React.useRef(null);
+  const scanCanvasRef = React.useRef(null);
   const commentInputRef = React.useRef(null);
   const seatRef = React.useRef(null);
 
@@ -63,39 +66,42 @@ export function PassengerMobileView({ initialToken = '', onBackToDashboard }) {
     };
   }, []);
 
-  // ─── Camera Scanner ──────────────────────────────────────────────────────
+  // ─── Camera Scanner (Cross-browser via jsQR) ─────────────────────────────
   const startCameraScanner = async () => {
     setCameraError('');
     setIsCameraActive(true);
     try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play();
-          if ('BarcodeDetector' in window) {
-            const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-            scanIntervalRef.current = setInterval(async () => {
-              if (videoRef.current && videoRef.current.readyState === 4) {
-                try {
-                  const codes = await detector.detect(videoRef.current);
-                  if (codes.length > 0) {
-                    const raw = codes[0].rawValue;
-                    const match = raw.match(/\/f\/([a-zA-Z0-9]+)/);
-                    const tok = match ? match[1] : raw;
-                    stopCameraScanner();
-                    setTokenInput(tok);
-                    setActiveFlow('choose');
-                  }
-                } catch {}
-              }
-            }, 500);
-          }
-        }
-      } else {
-        setCameraError('Camera access not supported on this browser.');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError('Camera access is not supported on this browser. Please upload a QR photo or enter the code manually.');
+        return;
       }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      streamRef.current = stream;
+
+      const attachAndScan = () => {
+        if (!videoRef.current) {
+          setTimeout(attachAndScan, 50);
+          return;
+        }
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+
+        if (!scanCanvasRef.current) {
+          scanCanvasRef.current = document.createElement('canvas');
+        }
+
+        if (scanIntervalRef.current) clearInterval(scanIntervalRef.current);
+        scanIntervalRef.current = setInterval(() => {
+          const decoded = decodeQRFromVideoFrame(videoRef.current, scanCanvasRef.current);
+          if (decoded?.token) {
+            stopCameraScanner();
+            setTokenInput(decoded.token);
+            setActiveFlow('choose');
+          }
+        }, 250);
+      };
+      attachAndScan();
     } catch {
       setCameraError('Camera permission denied. Please upload a QR photo or enter the code manually.');
     }
@@ -107,29 +113,37 @@ export function PassengerMobileView({ initialToken = '', onBackToDashboard }) {
     setIsCameraActive(false);
   };
 
-  const handleImageUpload = (e) => {
+  const handleImageUpload = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    if ('BarcodeDetector' in window) {
-      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-      const img = new Image();
-      img.src = URL.createObjectURL(file);
-      img.onload = async () => {
-        try {
-          const barcodes = await detector.detect(img);
-          if (barcodes.length > 0) {
-            const raw = barcodes[0].rawValue;
-            const match = raw.match(/\/f\/([a-zA-Z0-9]+)/);
-            const tok = match ? match[1] : raw;
-            setTokenInput(tok);
-            setActiveFlow('choose');
-            return;
-          }
-        } catch {}
-        useUIStore.getState().showToast({ type: 'info', title: 'Photo Uploaded', message: 'Please confirm the packaging token to proceed.' });
-      };
-    } else {
-      useUIStore.getState().showToast({ type: 'info', title: 'Photo Uploaded', message: 'Please enter the packaging token manually.' });
+
+    setIsDecodingImage(true);
+    try {
+      const decoded = await decodeQRFromImageFile(file);
+      if (decoded?.token) {
+        useUIStore.getState().showToast({
+          type: 'success',
+          title: 'QR Code Verified',
+          message: `Token ${decoded.token} detected.`
+        });
+        setTokenInput(decoded.token);
+        setActiveFlow('choose');
+      } else {
+        useUIStore.getState().showToast({
+          type: 'error',
+          title: 'QR Code Not Detected',
+          message: 'Could not read a valid QR code from this image. Please try a clearer photo or enter the 10-character code.'
+        });
+      }
+    } catch {
+      useUIStore.getState().showToast({
+        type: 'error',
+        title: 'Image Read Error',
+        message: 'Could not process this image file. Please try another photo or enter the code manually.'
+      });
+    } finally {
+      setIsDecodingImage(false);
     }
   };
 
@@ -348,10 +362,10 @@ export function PassengerMobileView({ initialToken = '', onBackToDashboard }) {
                     <span className="text-[10px] text-emerald-800">Scan QR seal with phone</span>
                   </button>
                   <label className="p-3.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 transition-all flex flex-col items-center justify-center text-center gap-1 cursor-pointer shadow-xs group">
-                    <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handleImageUpload} />
-                    <span className="text-2xl group-hover:scale-110 transition-transform">🖼️</span>
-                    <strong className="text-xs text-slate-900 font-bold">Upload QR Photo</strong>
-                    <span className="text-[10px] text-slate-500">Pick from gallery / snap</span>
+                    <input type="file" accept="image/*" className="hidden" onChange={handleImageUpload} disabled={isDecodingImage} />
+                    <span className="text-2xl group-hover:scale-110 transition-transform">{isDecodingImage ? '⏳' : '🖼️'}</span>
+                    <strong className="text-xs text-slate-900 font-bold">{isDecodingImage ? 'Scanning Photo...' : 'Upload QR Photo'}</strong>
+                    <span className="text-[10px] text-slate-500">Pick from gallery / file</span>
                   </label>
                 </div>
                 <div className="relative flex py-1 items-center">

@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Card, Button } from '../components/ui/index.js';
 import { useMetadataQuery } from '../api/index.js';
 import { useUIStore } from '../store/uiStore.js';
+import { decodeQRFromImageFile, decodeQRFromVideoFrame } from '../utils/qrDecoder.js';
 
 /**
  * Public Landing Website (Route: /)
@@ -16,9 +17,11 @@ export function LandingPage() {
   const [packagingToken, setPackagingToken] = useState('');
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [isDecodingImage, setIsDecodingImage] = useState(false);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const scanIntervalRef = useRef(null);
+  const scanCanvasRef = useRef(null);
 
   useEffect(() => {
     document.title = 'RailFood Audit — Indian Railways Food Quality & Traceability Portal';
@@ -42,43 +45,46 @@ export function LandingPage() {
     }
   };
 
-  // Camera scanner handlers with real BarcodeDetector support
+  // Cross-browser live camera scanner using jsQR
   const startCamera = async () => {
     setCameraError('');
     setIsCameraOpen(true);
     try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' }
-        });
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play();
-
-          if ('BarcodeDetector' in window) {
-            const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-            scanIntervalRef.current = setInterval(async () => {
-              if (videoRef.current && videoRef.current.readyState === 4) {
-                try {
-                  const codes = await detector.detect(videoRef.current);
-                  if (codes.length > 0) {
-                    const raw = codes[0].rawValue;
-                    const match = raw.match(/\/f\/([a-zA-Z0-9]+)/);
-                    const tok = match ? match[1] : raw;
-                    stopCamera();
-                    navigate(`/f/${tok}`);
-                  }
-                } catch {}
-              }
-            }, 500);
-          }
-        }
-      } else {
-        setCameraError('Camera access not supported on this browser.');
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError('Camera access is not supported on this browser. Please upload a QR photo or enter the 10-character code.');
+        return;
       }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' }
+      });
+      streamRef.current = stream;
+
+      // Wait a tick if modal just mounted so videoRef.current is attached
+      const attachAndScan = () => {
+        if (!videoRef.current) {
+          setTimeout(attachAndScan, 50);
+          return;
+        }
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+
+        if (!scanCanvasRef.current) {
+          scanCanvasRef.current = document.createElement('canvas');
+        }
+
+        if (scanIntervalRef.current) clearInterval(scanIntervalRef.current);
+        scanIntervalRef.current = setInterval(() => {
+          const decoded = decodeQRFromVideoFrame(videoRef.current, scanCanvasRef.current);
+          if (decoded?.token) {
+            stopCamera();
+            navigate(`/f/${decoded.token}`);
+          }
+        }, 250);
+      };
+      attachAndScan();
     } catch {
-      setCameraError('Camera permission denied or camera device busy.');
+      setCameraError('Camera permission denied or no camera found. Please upload a QR sticker photo or type the 10-character code.');
     }
   };
 
@@ -94,37 +100,36 @@ export function LandingPage() {
     setIsCameraOpen(false);
   };
 
-  const handleImageUpload = (e) => {
+  const handleImageUpload = async (e) => {
     const file = e.target.files?.[0];
-    if (file) {
-      if ('BarcodeDetector' in window) {
-        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-        const img = new Image();
-        img.src = URL.createObjectURL(file);
-        img.onload = async () => {
-          try {
-            const barcodes = await detector.detect(img);
-            if (barcodes.length > 0) {
-              const raw = barcodes[0].rawValue;
-              const match = raw.match(/\/f\/([a-zA-Z0-9]+)/);
-              const tok = match ? match[1] : raw;
-              navigate(`/f/${tok}`);
-              return;
-            }
-          } catch {}
-          useUIStore.getState().showToast({
-            type: 'info',
-            title: 'Photo Uploaded',
-            message: 'Image received. Please confirm the packaging token to proceed.'
-          });
-        };
+    e.target.value = ''; // Allow re-selecting the same file
+    if (!file) return;
+
+    setIsDecodingImage(true);
+    try {
+      const decoded = await decodeQRFromImageFile(file);
+      if (decoded?.token) {
+        useUIStore.getState().showToast({
+          type: 'success',
+          title: 'QR Code Verified',
+          message: `Token ${decoded.token} detected. Opening passenger portal...`
+        });
+        navigate(`/f/${decoded.token}`);
       } else {
         useUIStore.getState().showToast({
-          type: 'info',
-          title: 'Photo Uploaded',
-          message: 'Image received. Please enter the packaging token to proceed.'
+          type: 'error',
+          title: 'QR Code Not Detected',
+          message: 'Could not read a valid QR code from this image. Please upload a clearer photo or enter the 10-character code.'
         });
       }
+    } catch {
+      useUIStore.getState().showToast({
+        type: 'error',
+        title: 'Image Read Error',
+        message: 'Could not process this image file. Please try another photo or enter the 10-character code.'
+      });
+    } finally {
+      setIsDecodingImage(false);
     }
   };
 
@@ -338,12 +343,14 @@ export function LandingPage() {
                   <input
                     type="file"
                     accept="image/*"
-                    capture="environment"
                     className="hidden"
                     onChange={handleImageUpload}
+                    disabled={isDecodingImage}
                   />
-                  <span className="text-2xl group-hover:scale-110 transition-transform">🖼️</span>
-                  <strong className="text-xs text-slate-900 font-bold">Upload QR Sticker Photo</strong>
+                  <span className="text-2xl group-hover:scale-110 transition-transform">{isDecodingImage ? '⏳' : '🖼️'}</span>
+                  <strong className="text-xs text-slate-900 font-bold">
+                    {isDecodingImage ? 'Scanning QR Photo...' : 'Upload QR Sticker Photo'}
+                  </strong>
                   <span className="text-[11px] text-slate-500">Pick from gallery or file</span>
                 </label>
               </div>
